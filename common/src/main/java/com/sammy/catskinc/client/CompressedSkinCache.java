@@ -9,11 +9,9 @@ import org.lwjgl.opengl.GL;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -185,7 +183,7 @@ public final class CompressedSkinCache {
                                           Prepared prepared, long now) {
         String key = key(uuid, variant, LOSSLESS_LEVEL);
         GpuEntry entry = GPU.get(key);
-        if (entry != null && entry.source == prepared.lossless
+        if (entry != null && entry.source == prepared.lossless && !entry.evict
                 && client.getTextureManager().getTexture(entry.id, null) == entry.texture) {
             entry.lastUsed = now;
             return entry.id;
@@ -264,7 +262,7 @@ public final class CompressedSkinCache {
         while (it.hasNext()) {
             Map.Entry<String, GpuEntry> e = it.next();
             GpuEntry entry = e.getValue();
-            if (now - entry.lastUsed > IDLE_EVICT_MS || !isCurrent(e.getKey(), entry)) {
+            if (entry.evict || now - entry.lastUsed > IDLE_EVICT_MS || !isCurrent(e.getKey(), entry)) {
                 it.remove();
                 destroy(client, entry);
             }
@@ -311,18 +309,17 @@ public final class CompressedSkinCache {
         return LOSSLESS_SLOTS.size();
     }
 
-    /** Frees a player's lossless textures as soon as they lose their slot. Render thread. */
+    /**
+     * Marks a player's lossless textures for eviction when they lose their slot. Called mid-frame
+     * from a render path, where the texture may still be referenced by queued draws, so the next
+     * {@link #sweep()} destroys it instead. Render thread.
+     */
     private static void releaseLossless(UUID uuid) {
-        Minecraft client = Minecraft.getInstance();
         String prefix = uuid + "/";
-        List<String> keys = new ArrayList<>();
-        for (String key : GPU.keySet()) {
-            if (key.startsWith(prefix) && key.endsWith("/" + LOSSLESS_LEVEL)) {
-                keys.add(key);
+        for (Map.Entry<String, GpuEntry> e : GPU.entrySet()) {
+            if (e.getKey().startsWith(prefix) && e.getKey().endsWith("/" + LOSSLESS_LEVEL)) {
+                e.getValue().evict = true;
             }
-        }
-        for (String key : keys) {
-            destroy(client, GPU.remove(key));
         }
     }
 
@@ -443,6 +440,8 @@ public final class CompressedSkinCache {
         final long bytes;
         final Object source;
         long lastUsed;
+        // Set when the lossless slot is lost; sweep() destroys it outside of rendering.
+        boolean evict;
 
         GpuEntry(ResourceLocation id, AbstractTexture texture, long bytes, Object source, long lastUsed) {
             this.id = id;

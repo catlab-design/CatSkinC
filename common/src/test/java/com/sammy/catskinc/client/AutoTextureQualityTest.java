@@ -137,6 +137,20 @@ final class AutoTextureQualityTest {
     }
 
     @Test
+    void lowerCapShrinksHoldersWithoutANewcomer() {
+        List<UUID> released = new ArrayList<>();
+        LosslessSlots slots = new LosslessSlots(released::add);
+        slots.acquire(A, sq(3), 0, 3);
+        slots.acquire(B, sq(6), 0, 3);
+        slots.acquire(C, sq(9), 0, 3);
+        // Only the current holders keep being drawn after the cap drops to 1.
+        assertTrue(slots.acquire(A, sq(3), 10, 1));
+        assertEquals(List.of(C, B), released);
+        assertFalse(slots.acquire(B, sq(6), 10, 1));
+        assertEquals(1, slots.size());
+    }
+
+    @Test
     void maxLosslessPlayersIsClamped() {
         ModConfig config = ModConfig.get();
         config.setMaxLosslessPlayers(0);

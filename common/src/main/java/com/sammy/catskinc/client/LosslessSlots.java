@@ -13,7 +13,7 @@ import java.util.function.Consumer;
  * <p>At most {@code cap} players hold a slot. A player that stops being drawn for
  * {@link #RELEASE_MS} loses it; a newcomer that is clearly closer than the farthest holder
  * (by {@link #SWAP_MARGIN_BLOCKS}) takes that holder's slot. Released players are reported
- * to {@code onRelease} so their lossless GPU texture can be freed right away, which keeps
+ * to {@code onRelease} so their lossless GPU texture is freed on the next sweep, which keeps
  * VRAM bounded even in crowds. Not thread-safe: use from the render thread only.
  */
 final class LosslessSlots {
@@ -35,10 +35,13 @@ final class LosslessSlots {
         if (holder != null) {
             holder.distance = distance;
             holder.lastUsed = now;
-            return true;
         }
+        // Enforce a lowered cap on current holders too, not only when a newcomer arrives.
         while (holders.size() > Math.max(0, cap)) {
             release(farthest());
+        }
+        if (holders.containsKey(uuid)) {
+            return true;
         }
         if (holders.size() < cap) {
             holders.put(uuid, new Holder(distance, now));
