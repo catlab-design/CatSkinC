@@ -64,7 +64,6 @@ public final class WebSocketClient {
     private final AtomicInteger reconnectAttempt = new AtomicInteger(0);
     private volatile boolean stopped = false;
     private volatile String sessionToken = null;
-    private volatile java.util.UUID localUuid = null;
     private volatile CompletableFuture<Void> connectFuture = null;
     private volatile Runnable onDisconnectFallback = null;
 
@@ -172,10 +171,9 @@ public final class WebSocketClient {
                 // Send welcome/auth handshake
                 sendAuth(ws);
 
-                // Auto-subscribe to local UUID if set and authenticated
-                if (localUuid != null && sessionToken != null && !sessionToken.isBlank()) {
-                    subscribe(java.util.Set.of(localUuid));
-                }
+                // No subscribe message: the server then forwards every player's skin updates.
+                // Subscribing to only the local UUID would hide other players' new skins
+                // until the next poll.
 
                 listener.onOpen();
                 connectionPromise.complete(null);
@@ -350,17 +348,6 @@ public final class WebSocketClient {
         WebSocket ws = webSocketRef.get();
         if (ws != null) {
             sendAuth(ws);
-        }
-    }
-
-    /**
-     * Set the local player UUID for auto-subscription after connection.
-     */
-    public void setLocalUuid(java.util.UUID uuid) {
-        this.localUuid = uuid;
-        WebSocket ws = webSocketRef.get();
-        if (ws != null && sessionToken != null && !sessionToken.isBlank()) {
-            subscribe(java.util.Set.of(uuid));
         }
     }
 
