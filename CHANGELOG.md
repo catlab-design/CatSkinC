@@ -2,6 +2,22 @@
 
 All notable changes to this project should be documented in this file.
 
+## [4.1.2] - 2026-12-03
+
+### Added
+
+- **Skin Texture Quality** setting (Settings → Performance): **Lossless**, **Auto**,
+  **High**, **Balanced** or **Fastest**. Compressed presets store skins as
+  S3TC/DXT textures to cut VRAM use with many players or HD skins.
+- **Auto** keeps the nearest players' skins lossless (up to **Lossless Nearby
+  Players**) and compresses skins further away. Your own skin is never compressed.
+
+### Fixed
+
+- Other players' new skins now show up as soon as they are uploaded, instead of
+  after the next 5-second poll. The client no longer limits its live updates to
+  your own skin.
+
 ## [4.1.1] - 2026-10-23
 
 ### Added
