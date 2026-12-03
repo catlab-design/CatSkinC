@@ -311,7 +311,9 @@ public final class SkinManagerClient {
                     ModLog.warn("Mouth-open texture missing after download for {}", uuid);
                 }
 
-                if (CompressedSkinCache.shouldCompress(quality, skinImage.getWidth(), skinImage.getHeight())) {
+                // Presets only apply to other players: your own skin (inventory, first-person arm) stays lossless.
+                if (!isLocalPlayer(uuid)
+                        && CompressedSkinCache.shouldCompress(quality, skinImage.getWidth(), skinImage.getHeight())) {
                     long started = System.nanoTime();
                     CompressedSkinCache.LosslessSource lossless = new CompressedSkinCache.LosslessSource(
                             images.skinBytes, talkingImage == null ? null : images.mouthOpenBytes,
@@ -323,12 +325,13 @@ public final class SkinManagerClient {
                             prepared.bytes / 1024, (System.nanoTime() - started) / 1_000_000L);
                     closeQuietly(skinImage);
                     closeQuietly(talkingImage);
-                    // Drop any RGBA copies so only the compressed blocks stay resident.
+                    // Publish first so the player never resolves to no texture, then drop any
+                    // RGBA copies so only the compressed blocks stay resident.
+                    CompressedSkinCache.put(uuid, prepared);
                     closeQuietly(SKIN_IMAGES.remove(uuid));
                     closeQuietly(TALKING_IMAGES.remove(uuid));
                     INJECTED_IMAGE_HASH.remove(uuid);
                     MyopiaTextureCache.invalidate(uuid);
-                    CompressedSkinCache.put(uuid, prepared);
                     client.execute(() -> releaseLegacyTexture(uuid));
                     if (SkinOverrideStore.isManaged(uuid)) {
                         SkinOverrideStore.clear(uuid);
@@ -358,6 +361,15 @@ public final class SkinManagerClient {
                 }
             });
         }, DOWNLOAD_EXECUTOR);
+    }
+
+    private static boolean isLocalPlayer(UUID uuid) {
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client == null) {
+            return false;
+        }
+        UUID local = client.getSession() == null ? null : client.getSession().getUuidOrNull();
+        return uuid.equals(local) || (client.player != null && uuid.equals(client.player.getUuid()));
     }
 
     /** Frees the full-resolution RGBA texture once a player has switched to a compressed skin. */

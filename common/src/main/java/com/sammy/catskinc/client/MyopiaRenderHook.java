@@ -42,10 +42,11 @@ public final class MyopiaRenderHook {
 
     static MyopiaLod.Level levelFor(UUID uuid, double distanceSq) {
         ModConfig config = ModConfig.get();
-        // AUTO texture quality always follows distance, using the Myopia range and mode,
-        // even when Myopia itself is switched off.
+        // AUTO texture quality follows distance for the skins it compressed, using the Myopia
+        // range and mode, even when Myopia itself is switched off. Uncompressed skins (small,
+        // or no S3TC support) keep full resolution unless Myopia is on.
         boolean distanceAware = config.isMyopiaEnabled()
-                || config.getTextureQuality().losslessWhenNear()
+                || (config.getTextureQuality().losslessWhenNear() && CompressedSkinCache.has(uuid))
                 || (CatskincClient.isDebugPreviewEnabled() && config.isDebugForceMyopia());
         if (!distanceAware || Double.isNaN(distanceSq) || distanceSq == 0.0) {
             return MyopiaLod.Level.L0;
