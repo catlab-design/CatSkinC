@@ -84,7 +84,7 @@ public final class SkinManagerClient {
         if (uuid == null) {
             return null;
         }
-        ResourceLocation rendered = resolveRenderTexture(uuid);
+        ResourceLocation rendered = resolveRenderTexture(uuid, MyopiaLod.Level.L0, Double.NaN);
         if (rendered == null) {
             Long scheduledAt = FAST_RETRY_SCHEDULED.get(uuid);
             long now = System.currentTimeMillis();
@@ -102,7 +102,7 @@ public final class SkinManagerClient {
     }
 
     public static ResourceLocation getCached(UUID uuid) {
-        return uuid == null ? null : resolveRenderTexture(uuid);
+        return uuid == null ? null : resolveRenderTexture(uuid, MyopiaLod.Level.L0, Double.NaN);
     }
 
     /**
@@ -110,12 +110,21 @@ public final class SkinManagerClient {
      * given Myopia LOD level. {@code L0} (or {@code null}) yields the full-resolution texture.
      */
     public static ResourceLocation getCached(UUID uuid, MyopiaLod.Level level) {
-        return uuid == null ? null : resolveRenderTexture(uuid, level == null ? MyopiaLod.Level.L0 : level);
+        return getCached(uuid, level, Double.NaN);
+    }
+
+    /**
+     * World-render variant: {@code distanceSq} is the squared distance to the local player and lets
+     * the AUTO texture quality pick the lossless original for the nearest players.
+     */
+    public static ResourceLocation getCached(UUID uuid, MyopiaLod.Level level, double distanceSq) {
+        return uuid == null ? null
+                : resolveRenderTexture(uuid, level == null ? MyopiaLod.Level.L0 : level, distanceSq);
     }
 
     /** True when this player has a CatSkinC-managed skin image loaded (i.e. eligible for Myopia LOD). */
     public static boolean hasManagedSkin(UUID uuid) {
-        return uuid != null && SKIN_IMAGES.containsKey(uuid);
+        return uuid != null && (SKIN_IMAGES.containsKey(uuid) || CompressedSkinCache.has(uuid));
     }
 
     /** Installs a small synthetic skin for the development Myopia preview player. */
@@ -145,8 +154,8 @@ public final class SkinManagerClient {
         if (uuid == null) {
             return;
         }
-        if (!SKIN_IMAGES.containsKey(uuid) || shouldPoll(uuid)) {
-            if (!SKIN_IMAGES.containsKey(uuid)) {
+        if (!hasManagedSkin(uuid) || shouldPoll(uuid)) {
+            if (!hasManagedSkin(uuid)) {
                 Long scheduledAt = FAST_RETRY_SCHEDULED.get(uuid);
                 long now = System.currentTimeMillis();
                 if (scheduledAt == null || now - scheduledAt >= FAST_RETRY_MS) {
@@ -194,7 +203,7 @@ public final class SkinManagerClient {
         }
         LAST_SKIN_URL.remove(uuid);
         LAST_MOUTH_OPEN_URL.remove(uuid);
-        if (!SKIN_IMAGES.containsKey(uuid)) {
+        if (!hasManagedSkin(uuid)) {
             Long scheduledAt = FAST_RETRY_SCHEDULED.get(uuid);
             long now = System.currentTimeMillis();
             if (scheduledAt == null || now - scheduledAt >= FAST_RETRY_MS) {
@@ -244,16 +253,19 @@ public final class SkinManagerClient {
             LAST_SKIN_URL.put(uuid, skin.url());
             LAST_MOUTH_OPEN_URL.put(uuid, normalizedMouthOpen);
 
-            CompletableFuture<NativeImage> skinFuture = ServerApiClient.downloadImageAsync(skin.url());
-            CompletableFuture<NativeImage> mouthOpenFuture = normalizedMouthOpen.isEmpty()
+            CompletableFuture<ServerApiClient.DownloadedImage> skinFuture =
+                    ServerApiClient.downloadImageWithBytesAsync(skin.url());
+            CompletableFuture<ServerApiClient.DownloadedImage> mouthOpenFuture = normalizedMouthOpen.isEmpty()
                     ? CompletableFuture.completedFuture(null)
-                    : ServerApiClient.downloadImageAsync(normalizedMouthOpen);
+                    : ServerApiClient.downloadImageWithBytesAsync(normalizedMouthOpen);
             final boolean mouthOpenRequested = !normalizedMouthOpen.isEmpty();
             return skinFuture
-                    .thenCombine(mouthOpenFuture, (skinImage, mouthOpenImage) -> new DownloadedImages(
-                            skinImage,
-                            mouthOpenImage,
-                            mouthOpenRequested));
+                    .thenCombine(mouthOpenFuture, (skinResult, mouthOpenResult) -> new DownloadedImages(
+                            skinResult == null ? null : skinResult.image(),
+                            mouthOpenResult == null ? null : mouthOpenResult.image(),
+                            mouthOpenRequested,
+                            skinResult == null ? null : skinResult.bytes(),
+                            mouthOpenResult == null ? null : mouthOpenResult.bytes()));
         }).whenCompleteAsync((images, throwable) -> {
             if (throwable != null) {
                 ModLog.error("Skin apply failed for uuid=" + uuid, throwable);
@@ -291,23 +303,48 @@ public final class SkinManagerClient {
                     return;
                 }
 
-                // Enforce maxSkinResolution config - downscale if needed
-                int maxRes = ModConfig.get().getMaxSkinResolution();
-                NativeImage skinImage = images.skinImage;
-                if (skinImage.getWidth() > maxRes || skinImage.getHeight() > maxRes) {
-                    ModLog.debug("Downscaling skin for {} from {}x{} to {}x{}",
-                            uuid, skinImage.getWidth(), skinImage.getHeight(), maxRes, maxRes);
-                    NativeImage downscaled = new NativeImage(maxRes, maxRes, true);
-                    blitPixels(downscaled, skinImage);
-                    skinImage.close();
-                    skinImage = downscaled;
-                }
+                // Enforce maxSkinResolution and the texture quality cap - downscale if needed
+                ModConfig.TextureQuality quality = ModConfig.get().getTextureQuality();
+                int maxRes = quality.effectiveMaxResolution(ModConfig.get().getMaxSkinResolution());
+                NativeImage skinImage = downscaleToFit(uuid, images.skinImage, maxRes);
+                NativeImage mouthOpenImage = images.mouthOpenImage == null
+                        ? null : downscaleToFit(uuid, images.mouthOpenImage, maxRes);
 
-                NativeImage talkingImage = createOverlayImage(uuid, skinImage, images.mouthOpenImage,
+                NativeImage talkingImage = createOverlayImage(uuid, skinImage, mouthOpenImage,
                         "mouth-open");
                 if (images.mouthOpenRequested && talkingImage == null) {
                     ModLog.warn("Mouth-open texture missing after download for {}", uuid);
                 }
+
+                // Presets only apply to other players: your own skin (inventory, first-person arm) stays lossless.
+                if (!isLocalPlayer(uuid)
+                        && CompressedSkinCache.shouldCompress(quality, skinImage.getWidth(), skinImage.getHeight())) {
+                    long started = System.nanoTime();
+                    CompressedSkinCache.LosslessSource lossless = new CompressedSkinCache.LosslessSource(
+                            images.skinBytes, talkingImage == null ? null : images.mouthOpenBytes,
+                            ModConfig.get().getMaxSkinResolution());
+                    CompressedSkinCache.Prepared prepared =
+                            CompressedSkinCache.prepare(quality, skinImage, talkingImage, lossless);
+                    ModLog.debug("Compressed skin for {} ({}x{}, {}) to {} KB in {} ms",
+                            uuid, skinImage.getWidth(), skinImage.getHeight(), quality,
+                            prepared.bytes / 1024, (System.nanoTime() - started) / 1_000_000L);
+                    closeQuietly(skinImage);
+                    closeQuietly(talkingImage);
+                    // Publish first so the player never resolves to no texture, then drop any
+                    // RGBA copies so only the compressed blocks stay resident.
+                    CompressedSkinCache.put(uuid, prepared);
+                    closeQuietly(SKIN_IMAGES.remove(uuid));
+                    closeQuietly(TALKING_IMAGES.remove(uuid));
+                    INJECTED_IMAGE_HASH.remove(uuid);
+                    MyopiaTextureCache.invalidate(uuid);
+                    client.execute(() -> releaseLegacyTexture(uuid));
+                    if (SkinOverrideStore.isManaged(uuid)) {
+                        SkinOverrideStore.clear(uuid);
+                    }
+                    ModLog.trace("Compressed texture applied for {} (talkingVariant={})", uuid, talkingImage != null);
+                    return;
+                }
+                CompressedSkinCache.invalidate(uuid);
 
                 NativeImage previousSkin = SKIN_IMAGES.put(uuid, skinImage);
                 closeQuietly(previousSkin);
@@ -329,6 +366,47 @@ public final class SkinManagerClient {
                 }
             });
         }, DOWNLOAD_EXECUTOR);
+    }
+
+    private static boolean isLocalPlayer(UUID uuid) {
+        Minecraft client = Minecraft.getInstance();
+        if (client == null) {
+            return false;
+        }
+        UUID local = client.getUser() == null ? null : client.getUser().getProfileId();
+        return uuid.equals(local) || (client.player != null && uuid.equals(client.player.getUUID()));
+    }
+
+    /** Frees the full-resolution RGBA texture once a player has switched to a compressed skin. */
+    private static void releaseLegacyTexture(UUID uuid) {
+        if (!CompressedSkinCache.has(uuid)) {
+            return;
+        }
+        restorePixels(uuid);
+        if (FALLBACK_TEXTURES.remove(uuid)) {
+            ResourceLocation fallbackId = VANILLA_TEXTURES.remove(uuid);
+            Minecraft client = Minecraft.getInstance();
+            if (fallbackId != null && client != null) {
+                client.getTextureManager().release(fallbackId);
+            }
+        }
+    }
+
+    /** Scales {@code image} down (keeping aspect ratio) so neither side exceeds {@code maxRes}. */
+    static NativeImage downscaleToFit(UUID uuid, NativeImage image, int maxRes) {
+        int w = image.getWidth();
+        int h = image.getHeight();
+        if (w <= maxRes && h <= maxRes) {
+            return image;
+        }
+        double scale = (double) maxRes / Math.max(w, h);
+        int tw = Math.max(1, (int) Math.round(w * scale));
+        int th = Math.max(1, (int) Math.round(h * scale));
+        ModLog.debug("Downscaling skin for {} from {}x{} to {}x{}", uuid, w, h, tw, th);
+        NativeImage downscaled = new NativeImage(tw, th, true);
+        blitPixels(downscaled, image);
+        image.close();
+        return downscaled;
     }
 
     private static void finishFetch(UUID uuid) {
@@ -389,6 +467,8 @@ public final class SkinManagerClient {
         }
         FALLBACK_TEXTURES.clear();
         VANILLA_TEXTURES.clear();
+        CompressedSkinCache.clearAll();
+        MyopiaLodTracker.get().reset();
         ModLog.debug("Skin caches cleared ({} entries)", cacheSize);
     }
 
@@ -454,7 +534,9 @@ public final class SkinManagerClient {
     private static String computeImageHash(NativeImage image) {
         int w = image.getWidth();
         int h = image.getHeight();
-        long hash = w * 31L + h;
+        // Identity is part of the key: the talking variant differs only around the mouth,
+        // which the sampled rows below can miss.
+        long hash = (w * 31L + h) * 31 + System.identityHashCode(image);
         // Sample first row, middle row, last row
         int[] rows = {0, h / 2, h - 1};
         for (int row : rows) {
@@ -564,11 +646,14 @@ public final class SkinManagerClient {
         return copy;
     }
 
-    private static ResourceLocation resolveRenderTexture(UUID uuid) {
-        return resolveRenderTexture(uuid, MyopiaLod.Level.L0);
-    }
-
-    private static ResourceLocation resolveRenderTexture(UUID uuid, MyopiaLod.Level level) {
+    private static ResourceLocation resolveRenderTexture(UUID uuid, MyopiaLod.Level level, double distanceSq) {
+        if (CompressedSkinCache.has(uuid)) {
+            // Talking just switches to another prebuilt texture; no pixel copy or re-upload.
+            String variant = VoiceActivityTracker.isSpeaking(uuid)
+                    && CompressedSkinCache.hasVariant(uuid, MyopiaTextureCache.VARIANT_TALKING)
+                    ? MyopiaTextureCache.VARIANT_TALKING : MyopiaTextureCache.VARIANT_SKIN;
+            return CompressedSkinCache.get(uuid, variant, level, distanceSq);
+        }
         NativeImage image = SKIN_IMAGES.get(uuid);
         if (image == null) {
             return null;
@@ -607,6 +692,9 @@ public final class SkinManagerClient {
         closeQuietly(skin);
         NativeImage talking = TALKING_IMAGES.remove(uuid);
         closeQuietly(talking);
+        MyopiaTextureCache.invalidate(uuid);
+        CompressedSkinCache.invalidate(uuid);
+        MyopiaLodTracker.get().forget(uuid);
         if (client != null && FALLBACK_TEXTURES.remove(uuid)) {
             ResourceLocation fallbackId = VANILLA_TEXTURES.get(uuid);
             if (fallbackId != null) {
@@ -616,7 +704,7 @@ public final class SkinManagerClient {
         VANILLA_TEXTURES.remove(uuid);
     }
 
-    private static NativeImage createOverlayImage(
+    static NativeImage createOverlayImage(
             UUID uuid, NativeImage skinImage, NativeImage overlayImage, String variantName) {
         if (overlayImage == null) {
             return null;
@@ -694,11 +782,15 @@ public final class SkinManagerClient {
         FALLBACK_TEXTURES.clear();
         ORIGINAL_PIXELS.clear();
         MyopiaTextureCache.clearAll();
+        CompressedSkinCache.clearAll();
+        MyopiaLodTracker.get().reset();
     }
 
     private record DownloadedImages(
             NativeImage skinImage,
             NativeImage mouthOpenImage,
-            boolean mouthOpenRequested) {
+            boolean mouthOpenRequested,
+            byte[] skinBytes,
+            byte[] mouthOpenBytes) {
     }
 }

@@ -783,7 +783,15 @@ public final class ServerApiClient {
         return existing != null ? existing : created;
     }
 
+    /** A decoded texture together with the exact bytes it was decoded from. */
+    public record DownloadedImage(NativeImage image, byte[] bytes) {
+    }
+
     public static CompletableFuture<NativeImage> downloadImageAsync(String urlOrPath) {
+        return downloadImageWithBytesAsync(urlOrPath).thenApply(result -> result == null ? null : result.image());
+    }
+
+    public static CompletableFuture<DownloadedImage> downloadImageWithBytesAsync(String urlOrPath) {
         return CompletableFuture.supplyAsync(() -> {
             HttpURLConnection connection = null;
             try {
@@ -823,10 +831,11 @@ public final class ServerApiClient {
                     return null;
                 }
                 String expectedHash = connection.getHeaderField("X-CatSkin-Sha256");
-                NativeImage image;
+                byte[] bodyBytes;
                 try (InputStream in = connection.getInputStream()) {
-                    image = readImageDirect(in, cfg.maxImageBytes, expectedHash);
+                    bodyBytes = readAllBytes(in, cfg.maxImageBytes);
                 }
+                NativeImage image = decodeVerifiedImage(bodyBytes, expectedHash);
                 if (image == null || image.getWidth() <= 0 || image.getHeight() <= 0
                         || image.getWidth() > 8192 || image.getHeight() > 8192) {
                     ModLog.warn("Texture dimensions rejected for {}: {}x{}", urlOrPath,
@@ -838,7 +847,7 @@ public final class ServerApiClient {
                     return null;
                 }
                 ModLog.trace("Texture downloaded: {}x{} from {}", image.getWidth(), image.getHeight(), urlOrPath);
-                return image;
+                return new DownloadedImage(image, bodyBytes);
             } catch (Exception exception) {
                 ModLog.error("Texture download failed: " + urlOrPath, exception);
                 return null;
@@ -1147,11 +1156,6 @@ public final class ServerApiClient {
             } catch (Exception ex) {
                 ModLog.warn("Failed to acquire session token for WebSocket: {}", ex.getMessage());
             }
-        }
-
-        // Subscribe to local player UUID after successful connection
-        if (localUuid != null) {
-            wsClient.setLocalUuid(localUuid);
         }
 
         // Set SSE fallback for post-connect disconnects ONLY in AUTO mode
@@ -1717,20 +1721,16 @@ public final class ServerApiClient {
      * Reads an image from an InputStream directly, optionally verifying SHA-256 hash.
      * Avoids double allocation by streaming directly to NativeImage.
      */
-    private static NativeImage readImageDirect(InputStream in, int maxBytes, String expectedHash) throws IOException {
+    /** Verifies the optional server hash, then decodes. The bytes are kept for the lossless Auto level. */
+    private static NativeImage decodeVerifiedImage(byte[] bodyBytes, String expectedHash) throws IOException {
         if (expectedHash != null && !expectedHash.isBlank()) {
-            // Hash verification required: buffer to byte array first
-            byte[] bodyBytes = readAllBytes(in, maxBytes);
             String actualHash = sha256Hex(bodyBytes);
             if (!expectedHash.trim().equalsIgnoreCase(actualHash)) {
                 throw new IOException("Texture hash mismatch (expected=" + expectedHash.trim() + ", actual=" + actualHash + ")");
             }
-            try (ByteArrayInputStream imageInput = new ByteArrayInputStream(bodyBytes)) {
-                return NativeImage.read(imageInput);
-            }
-        } else {
-            // No hash verification: stream directly to NativeImage to avoid double allocation
-            return NativeImage.read(in);
+        }
+        try (ByteArrayInputStream imageInput = new ByteArrayInputStream(bodyBytes)) {
+            return NativeImage.read(imageInput);
         }
     }
 

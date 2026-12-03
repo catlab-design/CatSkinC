@@ -24,6 +24,7 @@ public final class CatskincClient {
     private static KeyMapping myopiaIncreaseKey;
     private static KeyMapping myopiaDecreaseKey;
     private static int tickCounter;
+    private static int compressedSweepTicks;
     private static boolean initialized;
     private static boolean debugPreviewEnabled = false;
     private static boolean debugForceMyopia = false;
@@ -88,6 +89,11 @@ public final class CatskincClient {
             }
             while (myopiaDecreaseKey.consumeClick()) {
                 adjustMyopiaDistance(-ModConfig.MYOPIA_DISTANCE_STEP);
+            }
+
+            if (++compressedSweepTicks >= 20) {
+                compressedSweepTicks = 0;
+                CompressedSkinCache.sweep();
             }
 
             if (client.level == null) {
