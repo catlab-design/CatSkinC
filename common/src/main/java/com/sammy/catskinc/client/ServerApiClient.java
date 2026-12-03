@@ -1158,11 +1158,6 @@ public final class ServerApiClient {
             }
         }
 
-        // Subscribe to local player UUID after successful connection
-        if (localUuid != null) {
-            wsClient.setLocalUuid(localUuid);
-        }
-
         // Set SSE fallback for post-connect disconnects ONLY in AUTO mode
         if (mode == ModConfig.ConnectionMode.AUTO) {
             wsClient.setOnDisconnectFallback(() -> {
